@@ -84,6 +84,54 @@ class OpenClawGatewayReadyFailureTest(unittest.TestCase):
         self.assertIs(ready, True)
         self.assertIn("Gateway port is listening.", buf.getvalue())
 
+    def _simulate_short_wait(self, *, ready_at=None, connect_time=0):
+        args = _make_args(gateway_ready_timeout=1, gateway_status_timeout=8)
+        now = 0.0
+        attempts = []
+
+        def sleep(seconds):
+            nonlocal now
+            self.assertGreater(seconds, 0)
+            now += seconds
+
+        def connect(address, timeout):
+            nonlocal now
+            attempts.append((now, timeout))
+            if ready_at is not None and now >= ready_at:
+                return contextlib.nullcontext()
+            now += min(connect_time, timeout)
+            raise ConnectionRefusedError("starting")
+
+        with (
+            mock.patch.object(self.mod.time, "monotonic", side_effect=lambda: now),
+            mock.patch.object(self.mod.time, "sleep", side_effect=sleep),
+            mock.patch.object(self.mod.socket, "create_connection", side_effect=connect),
+            mock.patch.object(self.mod, "run_command") as status,
+            mock.patch.object(self.mod, "print_gateway_logs") as logs,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            ready = self.mod.wait_gateway_ready(args)
+        return ready, now, attempts, status, logs
+
+    def test_short_wait_retries_before_running_diagnostics(self) -> None:
+        ready, elapsed, attempts, status, logs = self._simulate_short_wait(ready_at=0.15)
+        self.assertTrue(ready)
+        self.assertGreater(len(attempts), 1)
+        self.assertLess(elapsed, 1)
+        status.assert_not_called()
+        logs.assert_not_called()
+
+    def test_slow_connect_and_sleep_share_the_remaining_budget(self) -> None:
+        ready, elapsed, attempts, status, logs = self._simulate_short_wait(connect_time=0.8)
+        self.assertFalse(ready)
+        self.assertTrue(attempts)
+        for start, timeout in attempts:
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(start + timeout, 1)
+        self.assertAlmostEqual(elapsed, 1)
+        status.assert_called_once()
+        logs.assert_called_once()
+
     def test_start_gateway_raises_system_exit_when_gateway_never_listens(self) -> None:
         args = _make_args(
             gateway_port=18789,

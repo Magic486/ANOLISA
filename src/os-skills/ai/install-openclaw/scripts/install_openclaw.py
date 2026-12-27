@@ -2409,18 +2409,27 @@ def wait_gateway_ready(args):
 
     deadline = time.monotonic() + args.gateway_ready_timeout
     last_output = ""
-    while time.monotonic() < deadline:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
             with socket.create_connection(
                 ("127.0.0.1", args.gateway_port),
-                timeout=min(2, max(1, args.gateway_status_timeout)),
+                timeout=min(remaining, 2, max(1, args.gateway_status_timeout)),
             ):
                 print("Gateway port is listening.")
                 return True
         except OSError as exc:
             last_output = str(exc)
 
-        time.sleep(2)
+        # Keep the usual two-second interval for long waits, then leave
+        # room for another probe without spinning near the deadline.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        interval = min(2, max(0.1, remaining / 2))
+        time.sleep(min(remaining, interval))
 
     print("Gateway port did not listen before timeout. Recent socket output:")
     print(last_output.strip() or "(no status output)")
@@ -2935,7 +2944,10 @@ def parse_args():
     parser.add_argument("--skip-gateway", action="store_true")
     parser.add_argument("--gateway-port", type=int, default=18789)
     parser.add_argument("--gateway-command-timeout", type=int, default=30)
-    parser.add_argument("--gateway-ready-timeout", type=int, default=30)
+    parser.add_argument(
+        "--gateway-ready-timeout", type=int, default=30,
+        help="Seconds to wait for the local port before diagnostics (default: 30, 0 skips polling).",
+    )
     parser.add_argument("--gateway-status-timeout", type=int, default=8)
     parser.add_argument("--gateway-write-check-timeout", type=int, default=60)
     parser.add_argument(
